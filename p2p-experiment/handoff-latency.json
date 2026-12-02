@@ -1,0 +1,102 @@
+{
+  "finished_at": "2026-11-16T21:01:01.874664-06:00",
+  "total_elapsed_seconds": 25.41014575958252,
+  "nvlink_installed": false,
+  "scope": "256KiB captured writer+reader handoff, host/RAM versus receiver VRAM over PCIe; same synchronization, host/peer/host order per direction. 16 changing-payload correctness rounds; 1 warm batch and 6 measured batches of200handoffs per route. Model left loaded, no model-level TPS tested.",
+  "rows": [
+    {
+      "writer": 2,
+      "reader": 3,
+      "route": "host",
+      "bytes": 262144,
+      "handoffs_per_batch": 200,
+      "measured_batches": 6,
+      "median_us": 58.142827,
+      "min_us": 57.371715,
+      "max_us": 60.656425,
+      "correct": true
+    },
+    {
+      "writer": 2,
+      "reader": 3,
+      "route": "peer",
+      "bytes": 262144,
+      "handoffs_per_batch": 200,
+      "measured_batches": 6,
+      "median_us": 42.873115,
+      "min_us": 42.60499,
+      "max_us": 43.967355,
+      "correct": true
+    },
+    {
+      "writer": 2,
+      "reader": 3,
+      "route": "host",
+      "bytes": 262144,
+      "handoffs_per_batch": 200,
+      "measured_batches": 6,
+      "median_us": 55.971975,
+      "min_us": 55.33269,
+      "max_us": 58.55463,
+      "correct": true
+    },
+    {
+      "writer": 3,
+      "reader": 2,
+      "route": "host",
+      "bytes": 262144,
+      "handoffs_per_batch": 200,
+      "measured_batches": 6,
+      "median_us": 58.063437,
+      "min_us": 57.22781,
+      "max_us": 59.154855,
+      "correct": true
+    },
+    {
+      "writer": 3,
+      "reader": 2,
+      "route": "peer",
+      "bytes": 262144,
+      "handoffs_per_batch": 200,
+      "measured_batches": 6,
+      "median_us": 46.650082,
+      "min_us": 45.504545,
+      "max_us": 47.353315,
+      "correct": true
+    },
+    {
+      "writer": 3,
+      "reader": 2,
+      "route": "host",
+      "bytes": 262144,
+      "handoffs_per_batch": 200,
+      "measured_batches": 6,
+      "median_us": 56.737642,
+      "min_us": 55.74909,
+      "max_us": 57.198675,
+      "correct": true
+    }
+  ],
+  "directions": [
+    {
+      "pair": [
+        2,
+        3
+      ],
+      "host_us": 57.057401,
+      "peer_us": 42.873115,
+      "delta_us": 14.184286,
+      "speedup_percent": 33.0843373522078
+    },
+    {
+      "pair": [
+        3,
+        2
+      ],
+      "host_us": 57.4005395,
+      "peer_us": 46.650082,
+      "delta_us": 10.750457500000003,
+      "speedup_percent": 23.044884465583593
+    }
+  ]
+}

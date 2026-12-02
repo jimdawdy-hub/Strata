@@ -1,0 +1,317 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8659bf89..272ccf34 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -894,6 +894,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   strata_utf8_manifest(strata)
+   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
+   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
++  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
++    target_compile_definitions(strata PRIVATE STRATA_CUDA_PEER_HANDOFF=1)
++    add_executable(strata-peer-handoff-check EXCLUDE_FROM_ALL tests/core/peer_handoff_check.cpp)
++    target_include_directories(strata-peer-handoff-check PRIVATE ${_strata_gpu_include_directories})
++    target_link_libraries(strata-peer-handoff-check PRIVATE strata_kernels ${_strata_gpu_runtime_target})
++  endif()
+   if(WIN32 AND STRATA_ENABLE_HIP)
+     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
+     # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the
+diff --git a/docs/MULTI_GPU.md b/docs/MULTI_GPU.md
+index 51a65471..9d04460d 100644
+--- a/docs/MULTI_GPU.md
++++ b/docs/MULTI_GPU.md
+@@ -102,6 +102,15 @@ This is pipeline parallelism, not tensor parallelism. A token crosses from one c
+ hundred KB through pinned RAM). No NVLink or peer-to-peer access is needed, cards on x4 or x1 slots work, and each card's PCIe
+ share is probed on its own link. A `--pcie-frac` you give applies to every card and skips those probes.
+ 
++**Experimental CUDA peer hand-offs:** `STRATA_SPLIT_P2P=1` puts a boundary's payload in the receiving GPU's VRAM
++when CUDA permits the writing GPU to reach it and a store-kernel correctness probe passes. CUDA uses the available
++peer link, including NVLink on bridged cards. Other boundaries keep the host path, so mixed systems can use one
++linked pair. The switch is off by default and does not pool expert caches or turn the split into tensor parallelism.
++It covers both sets of hand-off buffers used by `--pipeline-windows`; overlap flags remain in host memory.
++A CUDA execution error aborts startup; an unsupported pair, allocation failure or mismatched probe falls back to
++host memory. Actual NVLink performance and end-to-end model correctness have not been validated for this path.
++`strata-peer-handoff-check WRITER READER` tests the buffer on CUDA ordinals before a model is loaded.
++
+ **What each card holds**
+ 
+ - Every card: a copy of the dense weights, its own session state (the KV cache of the full context), its verify window, its
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index e2657ae2..05e64e8f 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -47,6 +47,9 @@
+ #include "strata/core/remote_experts.hpp"
+ #include "strata/core/on_device.hpp"
+ #include "strata/core/peer_experts.hpp"
++#if defined(STRATA_CUDA_PEER_HANDOFF)
++#include "strata/core/peer_handoff.hpp"
++#endif
+ #include "strata/core/layer.hpp"
+ #include "strata/core/layout.hpp"
+ #include "strata/core/session.hpp"
+@@ -5443,6 +5446,10 @@ int main(int argc, char** argv) {
+     }
+     // ---- layer split across GPUs: each later stage's own copy of the dense weights, its session and (the last) the
+     // head, made on its device before the host arena is mapped (as the drafter below, for the same WDDM reason)
++#if defined(STRATA_CUDA_PEER_HANDOFF)
++    // Outlive the stages/verifiers whose captured graphs reference these buffers.
++    std::vector<std::unique_ptr<strata::core::PeerHandoff>> peer_handoffs;
++#endif
+     std::vector<std::unique_ptr<GpuStage>> stages;
+     // One stage's dense weights on its device (the caller has made it current): `trim` = only layers [lb, le).
+     auto load_stage_weights = [&](GpuStage& st, int64_t lb, int64_t le, bool trim) -> bool {
+@@ -10853,6 +10860,27 @@ int main(int argc, char** argv) {
+         auto stage_ver = [&](int st) -> strata::core::Verifier& {
+             return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
+         };
++        auto peer_handoff = [&]([[maybe_unused]] int boundary, [[maybe_unused]] size_t bytes) -> float* {
++#if defined(STRATA_CUDA_PEER_HANDOFF)
++            const char* asked = std::getenv("STRATA_SPLIT_P2P");
++            if (asked != nullptr && std::atoi(asked) != 0 && !split_same) {
++                const int writer = boundary == 0 ? strata::core::primary_device() : stages[(size_t) boundary - 1]->dev;
++                const int reader = stages[(size_t) boundary]->dev;
++                auto buffer = std::make_unique<strata::core::PeerHandoff>();
++                std::string reason;
++                if (buffer->open(writer, reader, bytes, reason)) {
++                    float* data = buffer->data();
++                    peer_handoffs.push_back(std::move(buffer));
++                    std::fprintf(stderr, "strata serve: layer split hand-off CUDA%d -> CUDA%d: validated P2P receiver VRAM (%zu bytes)\n",
++                                 writer, reader, bytes);
++                    return data;
++                }
++                std::fprintf(stderr, "strata serve: layer split hand-off CUDA%d -> CUDA%d: host fallback (%s)\n",
++                             writer, reader, reason.c_str());
++            }
++#endif
++            return nullptr;
++        };
+         auto pcie_num_of = [](double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
+         const int n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
+         // a layer split's hand-off buffers (and its pipelined windows) hold kVerifyMaxT rows: --lookup-max-t stops there
+@@ -10901,7 +10929,9 @@ int main(int argc, char** argv) {
+                                          : strata::kernels::kVerifyNarrowT;
+             const size_t hb = (size_t) hrows * (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
+             std::vector<float*> hand((size_t) n_stages - 1, nullptr);
+-            for (float*& h : hand) {
++            for (size_t i = 0; i < hand.size(); ++i) {
++                float*& h = hand[i];
++                if ((h = peer_handoff((int) i, hb)) != nullptr) continue;
+                 float* hh = nullptr;
+                 if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                     cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+@@ -10997,7 +11027,9 @@ int main(int argc, char** argv) {
+             const size_t hb = (size_t) strata::kernels::kVerifyNarrowT *
+                               (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
+             std::vector<float*> hand_b((size_t) n_stages - 1, nullptr);   // the odd windows' hand-off per boundary
+-            for (float*& h : hand_b) {
++            for (size_t i = 0; i < hand_b.size(); ++i) {
++                float*& h = hand_b[i];
++                if ((h = peer_handoff((int) i, hb)) != nullptr) continue;
+                 float* hh = nullptr;
+                 if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                     cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+diff --git a/include/strata/core/peer_handoff.hpp b/include/strata/core/peer_handoff.hpp
+new file mode 100644
+index 0000000..52fdd39
+--- /dev/null
++++ b/include/strata/core/peer_handoff.hpp
+@@ -0,0 +1,111 @@
++#pragma once
++// Opt-in layer-split payload in the receiving GPU's VRAM. The writer reaches it over CUDA P2P (NVLink when present).
++#include "strata/core/on_device.hpp"
++#include "strata/kernels/elementwise.hpp"
++#include <algorithm>
++#include <cstring>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace strata::core {
++
++class PeerHandoff {
++public:
++    ~PeerHandoff() { close(); }
++    PeerHandoff() = default;
++    PeerHandoff(const PeerHandoff&) = delete;
++    PeerHandoff& operator=(const PeerHandoff&) = delete;
++    float* data() const { return data_; }
++
++    // false: leave this boundary on its existing host path. A failed kernel/context is fatal, never hidden by fallback.
++    bool open(int writer, int reader, size_t bytes, std::string& reason) {
++        close();
++        reason.clear();
++        if (writer == reader || bytes == 0 || bytes % 16 != 0) {
++            reason = "same device or invalid hand-off size";
++            return false;
++        }
++        int capable = 0;
++        cudaError_t error = cudaDeviceCanAccessPeer(&capable, writer, reader);
++        if (error != cudaSuccess || !capable) {
++            if (error != cudaSuccess) cudaGetLastError();
++            reason = "CUDA peer access unavailable";
++            return false;
++        }
++        {
++            OnDevice on(writer);
++            error = cudaDeviceEnablePeerAccess(reader, 0);
++            if (error == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); error = cudaSuccess; }
++            if (error != cudaSuccess) {
++                reason = cudaGetErrorString(error);
++                cudaGetLastError();
++                return false;
++            }
++        }
++        device_ = reader;
++        {
++            OnDevice on(reader);
++            error = cudaMalloc((void**) &data_, bytes);
++            if (error != cudaSuccess) {
++                reason = cudaGetErrorString(error);
++                cudaGetLastError();
++                data_ = nullptr;
++                return false;
++            }
++            require(cudaMemset(data_, 0, bytes), "clear receiver");
++            require(cudaDeviceSynchronize(), "clear receiver sync");
++        }
++        // Some PHB/VM paths advertise P2P but lose data. Check the actual store kernel before graph capture.
++        const size_t words = std::min<size_t>(bytes / sizeof(float), 65536);
++        std::vector<float> expected(words), actual(words);
++        for (size_t i = 0; i < words; ++i) expected[i] = float(1 + (i * 2654435761u) % 4093u);
++        float* source = nullptr;
++        {
++            OnDevice on(writer);
++            error = cudaMalloc((void**) &source, words * sizeof(float));
++            if (error != cudaSuccess) {
++                reason = cudaGetErrorString(error);
++                cudaGetLastError();
++                close();
++                return false;
++            }
++            const auto free_source = [](float* p) { cudaFree(p); };
++            std::unique_ptr<float, decltype(free_source)> probe(source, free_source);
++            require(cudaMemcpy(source, expected.data(), words * sizeof(float), cudaMemcpyHostToDevice), "upload probe");
++            strata::kernels::copy_from_mapped(data_, source, words, nullptr);
++            require(cudaDeviceSynchronize(), "peer store sync");
++        }
++        {
++            OnDevice on(reader);
++            require(cudaMemcpy(actual.data(), data_, words * sizeof(float), cudaMemcpyDeviceToHost), "read probe");
++        }
++        if (std::memcmp(expected.data(), actual.data(), words * sizeof(float)) != 0) {
++            reason = "peer store validation returned incorrect data";
++            close();
++            return false;
++        }
++        {
++            OnDevice on(reader);
++            require(cudaMemset(data_, 0, bytes), "reset receiver");
++            require(cudaDeviceSynchronize(), "reset receiver sync");
++        }
++        return true;
++    }
++
++private:
++    static void require(cudaError_t error, const char* operation) {
++        if (error != cudaSuccess)
++            throw std::runtime_error(std::string("peer hand-off: ") + operation + ": " + cudaGetErrorString(error));
++    }
++    void close() {
++        if (data_ != nullptr) { OnDevice on(device_); cudaFree(data_); }
++        data_ = nullptr;
++        device_ = -1;
++    }
++    float* data_ = nullptr;
++    int device_ = -1;
++};
++
++}  // namespace strata::core
+diff --git a/tests/core/peer_handoff_check.cpp b/tests/core/peer_handoff_check.cpp
+new file mode 100644
+index 0000000..58b1aca
+--- /dev/null
++++ b/tests/core/peer_handoff_check.cpp
+@@ -0,0 +1,82 @@
++#include "strata/core/peer_handoff.hpp"
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <vector>
++
++static void require(bool ok, const char* message) {
++    if (!ok) { std::fprintf(stderr, "%s\n", message); std::exit(1); }
++}
++
++int main(int argc, char** argv) {
++    require(argc == 3, "usage: strata-peer-handoff-check WRITER READER (CUDA ordinals)");
++    const int writer = std::atoi(argv[1]), reader = std::atoi(argv[2]);
++    int before = -1, after = -1;
++    require(cudaGetDevice(&before) == cudaSuccess, "get device");
++    strata::core::PeerHandoff buffer;
++    std::string reason;
++    require(!buffer.open(writer, writer, 262144, reason) && buffer.data() == nullptr, "same-device fallback");
++    require(!buffer.open(writer, reader, 15, reason) && buffer.data() == nullptr, "unaligned-size fallback");
++    const bool opened = buffer.open(writer, reader, 262144, reason);
++    require(cudaGetDevice(&after) == cudaSuccess && before == after, "current device was not restored");
++    if (!opened) {
++        require(buffer.data() == nullptr && !reason.empty(), "unsupported pair must explain fallback");
++        std::printf("CUDA%d -> CUDA%d: host fallback: %s\n", writer, reader, reason.c_str());
++        return 2;
++    }
++    constexpr size_t words = 65536;
++    std::vector<float> expected(words), actual(words);
++    float *source = nullptr, *local = nullptr;
++    cudaStream_t stream[2] = {};
++    cudaGraph_t graph[2] = {};
++    cudaGraphExec_t executable[2] = {};
++    {
++        strata::core::OnDevice on(writer);
++        require(cudaMalloc((void**) &source, words * sizeof(float)) == cudaSuccess, "allocate source");
++        require(cudaStreamCreate(&stream[0]) == cudaSuccess, "writer stream");
++        require(cudaStreamBeginCapture(stream[0], cudaStreamCaptureModeThreadLocal) == cudaSuccess, "capture writer");
++        strata::kernels::copy_from_mapped(buffer.data(), source, words, stream[0]);
++        require(cudaStreamEndCapture(stream[0], &graph[0]) == cudaSuccess, "end writer capture");
++        require(cudaGraphInstantiateWithFlags(&executable[0], graph[0], 0) == cudaSuccess, "instantiate writer");
++    }
++    {
++        strata::core::OnDevice on(reader);
++        require(cudaMalloc((void**) &local, words * sizeof(float)) == cudaSuccess, "allocate receiver local");
++        require(cudaStreamCreate(&stream[1]) == cudaSuccess, "reader stream");
++        require(cudaStreamBeginCapture(stream[1], cudaStreamCaptureModeThreadLocal) == cudaSuccess, "capture reader");
++        strata::kernels::copy_from_mapped(local, buffer.data(), words, stream[1]);
++        require(cudaStreamEndCapture(stream[1], &graph[1]) == cudaSuccess, "end reader capture");
++        require(cudaGraphInstantiateWithFlags(&executable[1], graph[1], 0) == cudaSuccess, "instantiate reader");
++        require(cudaGraphLaunch(executable[1], stream[1]) == cudaSuccess, "prime reader cache");
++        require(cudaStreamSynchronize(stream[1]) == cudaSuccess, "prime sync");
++    }
++    for (int round = 0; round < 16; ++round) {
++        for (size_t i = 0; i < words; ++i) expected[i] = float((i * 31 + round * 997) % 65521);
++        {
++            strata::core::OnDevice on(writer);
++            require(cudaMemcpy(source, expected.data(), words * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "upload source");
++            require(cudaGraphLaunch(executable[0], stream[0]) == cudaSuccess, "writer graph");
++            require(cudaStreamSynchronize(stream[0]) == cudaSuccess, "writer sync");
++        }
++        {
++            strata::core::OnDevice on(reader);
++            require(cudaGraphLaunch(executable[1], stream[1]) == cudaSuccess, "reader graph");
++            require(cudaStreamSynchronize(stream[1]) == cudaSuccess, "reader sync");
++            require(cudaMemcpy(actual.data(), local, words * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "download receiver");
++        }
++        require(std::memcmp(actual.data(), expected.data(), words * sizeof(float)) == 0, "captured peer payload mismatch");
++    }
++    for (int side = 0; side < 2; ++side) {
++        strata::core::OnDevice on(side == 0 ? writer : reader);
++        require(cudaGraphExecDestroy(executable[side]) == cudaSuccess, "destroy executable");
++        require(cudaGraphDestroy(graph[side]) == cudaSuccess, "destroy graph");
++        require(cudaStreamDestroy(stream[side]) == cudaSuccess, "destroy stream");
++        require(cudaFree(side == 0 ? source : local) == cudaSuccess, "free local buffer");
++    }
++    require(!buffer.open(writer, reader, std::numeric_limits<size_t>::max() & ~size_t(15), reason), "oversized allocation must fall back");
++    require(buffer.data() == nullptr && !reason.empty(), "allocation fallback must release the previous payload");
++    require(cudaGetDevice(&after) == cudaSuccess && before == after, "allocation fallback changed the current device");
++    std::printf("CUDA%d -> CUDA%d: captured receiver-VRAM hand-off passed 16 rounds of %zu words\n", writer, reader, words);
++    return 0;
++}

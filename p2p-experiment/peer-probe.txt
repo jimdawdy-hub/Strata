@@ -1,0 +1,6 @@
+CUDA2 -> CUDA3 reported_peer_access=1
+CUDA3 -> CUDA2 reported_peer_access=1
+CUDA2 -> CUDA3 peer_copy_exact=true (262144 bytes)
+CUDA2 -> CUDA3 kernel_peer_write_exact=true
+CUDA3 -> CUDA2 peer_copy_exact=true (262144 bytes)
+CUDA3 -> CUDA2 kernel_peer_write_exact=true
